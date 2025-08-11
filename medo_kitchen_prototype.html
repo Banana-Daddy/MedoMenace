@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Medo the Menace: Kitchen Chaos — Prototype</title>
+<style>
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: #f8f5ef;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+  }
+  #game {
+    width: 100vw;
+    height: 100vh;
+    touch-action: none; /* avoid browser gestures on mobile */
+  }
+  .ui {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    padding: 10px;
+    box-sizing: border-box;
+    pointer-events: none; /* let phaser get input except buttons themselves */
+  }
+  .btn {
+    pointer-events: auto;
+    font-size: clamp(12px, 2.8vw, 18px);
+    background: #ffffffcc;
+    border: 2px solid #111;
+    border-radius: 12px;
+    padding: 10px 6px;
+    text-align: center;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    position: relative;
+  }
+  .btn.cooldown::after{
+    content: attr(data-cd);
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: #00000060;
+    color: #fff;
+    border-radius: 10px;
+    font-weight: 700;
+  }
+  .hud {
+    position: fixed;
+    left: 8px;
+    top: 8px;
+    background: #ffffffc8;
+    border: 2px solid #111;
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-weight: 600;
+  }
+  .meter {
+    display: inline-grid;
+    width: 140px;
+    height: 12px;
+    border: 2px solid #222;
+    border-radius: 8px;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-left: 6px;
+  }
+  .meter > span {
+    background: #ff7f50;
+    width: 0%;
+    transition: width 180ms linear;
+  }
+  .overlay {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: #00000080;
+    color: white;
+    text-align: center;
+    padding: 20px;
+    z-index: 2;
+  }
+  .overlay.hidden { display: none; }
+  .card {
+    background: #1f1f1f;
+    border-radius: 16px;
+    padding: 18px;
+    max-width: 520px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  }
+  .card h1 { margin: 6px 0 8px; font-size: 22px; }
+  .card p { margin: 0 0 10px; opacity: .9; }
+  .card button {
+    margin-top: 10px;
+    background: white;
+    border: none;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div id="game"></div>
+
+<div class="hud">
+  <span>Score: <span id="score">0</span></span>
+  <span style="margin-left:10px;">Tummy:</span>
+  <span class="meter"><span id="tummybar"></span></span>
+</div>
+
+<div class="ui">
+  <div id="btn-leave" class="btn">Leave it!</div>
+  <div id="btn-drop"  class="btn">Drop it!</div>
+  <div id="btn-no"    class="btn">No!</div>
+  <div id="btn-bad"   class="btn">Bad boy.</div>
+</div>
+
+<div id="overlay" class="overlay">
+  <div class="card">
+    <h1>Medo the Menace: Kitchen Chaos</h1>
+    <p>Drag Amanda left/right to block. Tap commands when needed.</p>
+    <p><b>Goal:</b> Keep Medo from eating. If he overeats, his tummy hurts 💩 → game over.</p>
+    <button id="startBtn">Start</button>
+  </div>
+</div>
+
+<!-- Phaser -->
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.70.0/dist/phaser.min.js"></script>
+<script>
+(() => {
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+
+  // Cooldowns (seconds)
+  const COOLDOWNS = {
+    leave: 2.0,
+    drop: 5.0,
+    no: 0.8,
+    bad: 6.0
+  };
+
+  const state = {
+    score: 0,
+    tummy: 0, // 0..100
+    running: false,
+    mischief: 0, // increases if you use Bad Boy
+  };
+
+  // Simple WebAudio placeholder "bark" & "voice" SFX
+  let audioCtx = null;
+  function unlockAudio() {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+  }
+  function beep(freq=600, dur=0.12) {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = "square";
+    o.frequency.value = freq;
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.001, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.08, audioCtx.currentTime + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.start();
+    o.stop(audioCtx.currentTime + dur + 0.02);
+  }
+  function bark() { beep(280, 0.1); setTimeout(()=>beep(240,0.12), 120); }
+  function whine() { beep(520, 0.15); }
+  function voice() { beep(700, 0.08); }
+
+  // UI helpers
+  const qs = sel => document.querySelector(sel);
+  const scoreEl = qs('#score');
+  const tummybar = qs('#tummybar');
+  const overlay = qs('#overlay');
+
+  // Button cooldown handling
+  function cooldownify(id, seconds, onClick) {
+    const el = qs(id);
+    let t = 0;
+    let cd = 0;
+    let last = performance.now();
+    function tick(time) {
+      const dt = (time - last) / 1000;
+      last = time;
+      if (cd > 0) {
+        cd -= dt;
+        el.classList.add('cooldown');
+        el.setAttribute('data-cd', Math.max(0, cd).toFixed(1));
+        if (cd <= 0) {
+          el.classList.remove('cooldown');
+          el.removeAttribute('data-cd');
+        }
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+    el.addEventListener('click', () => {
+      if (cd > 0) return;
+      cd = seconds;
+      onClick();
+    });
+    return {
+      setCooldown: (s)=>{ cd = s; },
+      ready: ()=> cd <= 0
+    };
+  }
+
+  // Phaser scene
+  class Kitchen extends Phaser.Scene {
+    constructor() { super('kitchen'); }
+    preload() { /* no external assets; draw with graphics */ }
+    create() {
+      state.running = true;
+      this.timeStart = performance.now();
+      unlockAudio();
+
+      // WORLD
+      const width = this.scale.width;
+      const height = this.scale.height;
+
+      // Nice mid-century palette
+      this.cameras.main.setBackgroundColor('#f8f5ef');
+
+      // Draw background (mid-century-ish)
+      const bg = this.add.graphics();
+      // wall
+      bg.fillStyle(0xf0ece4, 1).fillRect(0, 0, width, height);
+      // starburst clock
+      const cx = width-80, cy = 80;
+      bg.lineStyle(3, 0x333333, 1);
+      for (let i=0;i<12;i++){
+        const a = (i/12)*Math.PI*2;
+        bg.beginPath();
+        bg.moveTo(cx + Math.cos(a)*8, cy + Math.sin(a)*8);
+        bg.lineTo(cx + Math.cos(a)*24, cy + Math.sin(a)*24);
+        bg.strokePath();
+      }
+      bg.fillStyle(0x333333, 1).fillCircle(cx, cy, 6);
+
+      // counter platform (Amanda guards front of it)
+      this.counterY = Math.floor(height*0.55);
+      const counter = this.add.rectangle(width/2, this.counterY+40, width, 80, 0xc3b8a6).setStrokeStyle(2, 0x333333);
+      const counterTop = this.add.rectangle(width/2, this.counterY, width, 10, 0x9d917e);
+
+      // Physics
+      this.physics.world.setBounds(0, 0, width, height);
+      this.player = this.addPlayer(width/2, this.counterY+70);
+      this.medo = this.addMedo(width*0.25, this.counterY+70);
+
+      // Groups
+      this.foods = this.physics.add.group();
+
+      // Colliders
+      this.physics.add.collider(this.medo, this.player, (medo, am) => {
+        // Small bounce when Medo hits Amanda
+        medo.setVelocityX((medo.x < am.x ? -1 : 1) * (120+Phaser.Math.Between(0,50)));
+        medo.setVelocityY(-40);
+      });
+
+      // Overlap Medo <-> Food
+      this.physics.add.overlap(this.medo, this.foods, (medo, food) => {
+        if (food.getData('eaten')) return;
+        // if Amanda is close, block by body (simple check)
+        const distToAmanda = Math.abs(this.player.x - food.x);
+        const blocked = distToAmanda < 60 && this.player.y < medo.y + 40;
+        if (!blocked) {
+          this.medoGrabFood(food);
+        }
+      });
+
+      // Food spawner
+      this.spawnTimer = this.time.addEvent({
+        delay: 1600,
+        loop: true,
+        callback: () => this.spawnFood()
+      });
+
+      // Difficulty ramp
+      this.rampTimer = this.time.addEvent({
+        delay: 4500,
+        loop: true,
+        callback: () => {
+          this.medoSpeed = Math.min(220, this.medoSpeed + 10 + state.mischief*2);
+          this.spawnTimer.delay = Math.max(800, this.spawnTimer.delay - 40);
+        }
+      });
+
+      // Medo AI tick
+      this.medoState = 'patrol';
+      this.medoSpeed = 150;
+      this.targetFood = null;
+
+      // Input: drag Amanda horizontally
+      this.input.on('pointermove', (p)=>{
+        if (!p.isDown) return;
+        const x = Phaser.Math.Clamp(p.worldX, 30, width-30);
+        this.player.setX(x);
+      });
+
+      // Add buttons
+      this.ui = {
+        leave: cooldownify('#btn-leave', COOLDOWNS.leave, ()=>this.cmdLeave()),
+        drop:  cooldownify('#btn-drop',  COOLDOWNS.drop,  ()=>this.cmdDrop()),
+        no:    cooldownify('#btn-no',    COOLDOWNS.no,    ()=>this.cmdNo()),
+        bad:   cooldownify('#btn-bad',   COOLDOWNS.bad,   ()=>this.cmdBad())
+      };
+
+      // Score ticker
+      this.scoreTicker = this.time.addEvent({
+        delay: 1000,
+        loop: true,
+        callback: ()=>{
+          state.score += 1;
+          scoreEl.textContent = state.score;
+        }
+      });
+    }
+
+    addPlayer(x,y){
+      // Amanda placeholder: stylized figure
+      const g = this.add.graphics();
+      const w=50, h=80;
+      g.fillStyle(0xffffff).fillRoundedRect(-w/2,-h/2,w,h,12);
+      g.lineStyle(3,0x111111).strokeRoundedRect(-w/2,-h/2,w,h,12);
+      // white tennis skirt triangles
+      g.fillStyle(0xffffff).fillTriangle(-w/2,10, 0,40, w/2,10);
+      g.lineStyle(2,0x111111).strokeTriangle(-w/2,10, 0,40, w/2,10);
+      // head
+      g.fillStyle(0x2b2b2b).fillCircle(0, -h/2-14, 16);
+      const c = this.physics.add.existing(g);
+      const s = g;
+      this.physics.world.enable(s);
+      s.body.setCollideWorldBounds(true).setImmovable(true);
+      s.setPosition(x,y);
+      return s;
+    }
+
+    addMedo(x,y){
+      // Medo placeholder: fluffy rounded dog shape
+      const g = this.add.graphics();
+      g.fillStyle(0xd0d4d9).fillEllipse(0,0,70,50);
+      g.fillStyle(0x3b3f44).fillEllipse(-10,-10,22,18); // ear
+      g.fillStyle(0x3b3f44).fillEllipse( 14,-10,22,18); // ear
+      g.fillStyle(0xffffff).fillEllipse(8,5,26,18); // snout
+      g.lineStyle(3,0x333333).strokeEllipse(0,0,70,50);
+      const s = this.physics.add.existing(g);
+      const b = g.body;
+      b.setCircle(28, -28, -25);
+      g.setPosition(x,y);
+      s.body.setCollideWorldBounds(true);
+      return g;
+    }
+
+    spawnFood(){
+      if (!state.running) return;
+      const width = this.scale.width;
+      const height = this.scale.height;
+
+      // choose floor vs counter (weighted towards counter)
+      const onCounter = Math.random() < 0.65;
+      const x = Phaser.Math.Between(60, width-60);
+      const y = onCounter ? this.counterY - 24 : height - 50;
+
+      const g = this.add.graphics();
+      const idx = Phaser.Math.Between(0,2);
+      const colors = [0xffe08a, 0xf7a8b8, 0xa2d6f9];
+      const outlines = [0x8b5a2b, 0x7a2946, 0x2b5a8b];
+      g.fillStyle(colors[idx]).fillRoundedRect(-16,-10,32,20,6);
+      g.lineStyle(2,outlines[idx]).strokeRoundedRect(-16,-10,32,20,6);
+      g.setPosition(x,y);
+
+      this.physics.add.existing(g);
+      const s = g;
+      s.body.setImmovable(true);
+      s.setData('onCounter', onCounter);
+      s.setData('eaten', false);
+      this.foods.add(s);
+
+      // Nudge Medo to consider new target
+      this.pickTargetFood();
+    }
+
+    pickTargetFood(){
+      let nearest = null, best = 1e9;
+      this.foods.children.iterate(f => {
+        if (!f || f.getData('eaten')) return;
+        const d = Phaser.Math.Distance.Between(this.medo.x, this.medo.y, f.x, f.y);
+        if (d < best) { best = d; nearest = f; }
+      });
+      this.targetFood = nearest;
+    }
+
+    medoGrabFood(food){
+      food.setData('eaten', true);
+      // Play smirk state briefly
+      this.medoState = 'smirk';
+      bark();
+      // Visual: turn food slightly and attach to Medo (fake)
+      this.tweens.add({ targets: food, x: this.medo.x+20, y: this.medo.y, duration: 120 });
+      // After short delay, consume
+      this.time.delayedCall(450, ()=>{
+        food.destroy();
+        // Increase tummy
+        const bump = 16 + Phaser.Math.Between(0,5);
+        state.tummy = Math.min(100, state.tummy + bump);
+        tummybar.style.width = state.tummy + '%';
+        if (state.tummy >= 100) {
+          this.gameOver();
+        } else {
+          // resume chase
+          this.medoState = 'patrol';
+          this.pickTargetFood();
+        }
+      });
+    }
+
+    cmdLeave(){
+      if (!state.running) return;
+      voice(); whine();
+      // Stun Medo briefly & lower current temptation (slow for a moment)
+      this.medoState = 'stunned';
+      const prevSpeed = this.medoSpeed;
+      this.medoSpeed = Math.max(80, this.medoSpeed - 40);
+      this.time.delayedCall(700, ()=>{
+        this.medoState = 'patrol';
+        this.medoSpeed = prevSpeed;
+      });
+    }
+    cmdDrop(){
+      if (!state.running) return;
+      voice();
+      // If a just-grabbed food exists nearby, "drop" by spawning back to floor
+      if (this.targetFood && this.targetFood.getData('eaten')) return; // already gone
+      // fake effect: nudge any food within 70px from Medo back to floor
+      const food = this.nearbyFood(70);
+      if (food) {
+        whine();
+        const floorY = this.scale.height - 50;
+        this.tweens.add({ targets: food, y: floorY, duration: 200, ease: 'Sine.easeOut' });
+        food.setData('onCounter', false);
+      }
+    }
+    cmdNo(){
+      if (!state.running) return;
+      voice();
+      // Push Medo away from Amanda
+      const dir = Math.sign(this.medo.x - this.player.x) || (Math.random()<0.5?-1:1);
+      this.medo.body.setVelocityX(dir * (220 + Phaser.Math.Between(0,60)));
+      this.medo.body.setVelocityY(-60);
+    }
+    cmdBad(){
+      if (!state.running) return;
+      voice(); setTimeout(whine, 100);
+      // Stronger stun, but increase future mischief
+      this.medoState = 'stunned';
+      const prev = this.medoSpeed;
+      this.medoSpeed = Math.max(60, this.medoSpeed - 80);
+      this.time.delayedCall(1200, ()=>{
+        this.medoState = 'patrol';
+        this.medoSpeed = prev;
+      });
+      state.mischief = Math.min(10, state.mischief + 1);
+    }
+
+    nearbyFood(radius){
+      let hit = null;
+      this.foods.children.iterate(f => {
+        if (!f || f.getData('eaten')) return;
+        const d = Phaser.Math.Distance.Between(this.medo.x, this.medo.y, f.x, f.y);
+        if (d <= radius) { hit = f; }
+      });
+      return hit;
+    }
+
+    gameOver(){
+      state.running = false;
+      // Poop gag
+      const poop = this.add.text(this.medo.x, this.medo.y-20, "💩", { fontSize: '48px' }).setOrigin(0.5);
+      this.time.delayedCall(200, ()=>bark());
+      // Stop spawns
+      this.foods.clear(true, true);
+      this.spawnTimer.remove(false);
+      this.scoreTicker.remove(false);
+
+      // Show overlay
+      setTimeout(()=>{
+        overlay.classList.remove('hidden');
+        overlay.querySelector('h1').textContent = "Game Over";
+        overlay.querySelector('p').innerHTML = `Score: <b>${state.score}</b> — Medo's tummy hurts. Try again?`;
+        overlay.querySelector('button').textContent = "Restart";
+      }, 500);
+    }
+
+    update(time, delta){
+      if (!state.running) return;
+      // Track food
+      if (!this.targetFood || this.targetFood.getData('eaten')) this.pickTargetFood();
+
+      // Simple AI
+      if (this.medoState === 'patrol' || this.medoState === 'chase') {
+        const speed = this.medoSpeed;
+        let tx = this.targetFood ? this.targetFood.x : this.scale.width/2 + Math.sin(time*0.001)*100;
+        // Move towards target X
+        const dir = Math.sign(tx - this.medo.x);
+        this.medo.body.setVelocityX(dir * speed);
+        // Jump if target on counter and close
+        if (this.targetFood && this.targetFood.getData('onCounter')) {
+          const dx = Math.abs(this.targetFood.x - this.medo.x);
+          if (dx < 30 && this.medo.body.onFloor && this.medo.y >= this.counterY+60) {
+            this.medo.body.setVelocityY(-220 - Phaser.Math.Between(0,40));
+          }
+        }
+      } else if (this.medoState === 'stunned') {
+        this.medo.body.setVelocityX(0);
+      }
+    }
+  }
+
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'game',
+    width: window.innerWidth,
+    height: window.innerHeight,
+    physics: {
+      default: 'arcade',
+      arcade: {
+        gravity: { y: 480 },
+        debug: false
+      }
+    },
+    scale: {
+      mode: Phaser.Scale.RESIZE,
+      autoCenter: Phaser.Scale.CENTER_BOTH
+    },
+    fps: { target: 60, min: 30 },
+    scene: [Kitchen]
+  };
+
+  let game = null;
+
+  function startGame(){
+    // reset state
+    state.score = 0;
+    state.tummy = 0;
+    state.mischief = 0;
+    scoreEl.textContent = '0';
+    tummybar.style.width = '0%';
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+
+    if (game) {
+      game.destroy(true);
+      document.getElementById('game').innerHTML = '';
+    }
+    game = new Phaser.Game(config);
+    overlay.classList.add('hidden');
+  }
+
+  document.getElementById('startBtn').addEventListener('click', startGame);
+
+  // Prevent touch scroll on the buttons area
+  document.querySelectorAll('.btn').forEach(b=>{
+    b.addEventListener('touchstart', e=>e.stopPropagation(), {passive:false});
+    b.addEventListener('touchmove', e=>e.stopPropagation(), {passive:false});
+  });
+
+})();
+</script>
+</body>
+</html>
